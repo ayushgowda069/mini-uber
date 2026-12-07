@@ -2,6 +2,7 @@ import { createClient } from "redis";
 import { env } from "./env.js";
 
 export const redisClient = createClient({
+    disableOfflineQueue: true,
     socket: {
         host: env.redis.host,
         port: env.redis.port,

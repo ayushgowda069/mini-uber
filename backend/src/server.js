@@ -1,77 +1,35 @@
-import express from "express";
-import cors from "cors";
+import { randomBytes } from 'node:crypto';
+import { env } from './config/env.js';
+import { pool, connectPostgres } from './config/postgres.js';
+import { redisClient, connectRedis } from './config/redis.js';
+import { createApp } from './app.js';
+import { initializeRides } from './rides.js';
 
-import { env } from "./config/env.js";
+try {
+    await connectPostgres();
+    await initializeRides(pool);
+    connectRedis().catch(error => console.warn('Starting without route caching:', error.message));
 
-import {
-    pool,
-    connectPostgres
-} from "./config/postgres.js";
-
-import {
-    redisClient,
-    connectRedis
-} from "./config/redis.js";
-
-const app = express();
-
-// Middleware
-app.use(cors({
-    origin: env.frontendUrl
-}));
-
-app.use(express.json());
-
-// Health check endpoint
-app.get("/api/health", async (req, res) => {
-    const services = {
-        postgres: "disconnected",
-        redis: "disconnected"
-    };
-
-    try {
-        await pool.query("SELECT 1");
-        services.postgres = "connected";
-    } catch (error) {
-        console.error("PostgreSQL health check failed:", error.message);
-    }
-
-    try {
-        if (redisClient.isReady) {
-            await redisClient.ping();
-            services.redis = "connected";
-        }
-    } catch (error) {
-        console.error("Redis health check failed:", error.message);
-    }
-
-    const healthy =
-        services.postgres === "connected" &&
-        services.redis === "connected";
-
-    res.status(healthy ? 200 : 503).json({
-        status: healthy ? "success" : "degraded",
-        message: "Mini Uber backend is running",
-        services
-    });
-});
-
-// Application startup
-async function startServer() {
-    try {
-        await connectPostgres();
-        await connectRedis();
-
-        app.listen(env.port, () => {
-            console.log(
-                `Mini Uber server running on port ${env.port}`
-            );
-        });
-
-    } catch (error) {
-        console.error("Server startup failed:", error.message);
+    const secret = env.quoteSecret || randomBytes(32);
+    if (!env.quoteSecret) console.warn('QUOTE_SECRET is unset. Quotes expire when the server restarts.');
+    const { server, io, tick } = createApp({ env, secret, pool, redis: redisClient });
+    const timer = setInterval(tick, 1000);
+    server.on('error', error => {
+        console.error('HTTP server failed:', error.message);
         process.exit(1);
-    }
-}
+    });
+    server.listen(env.port, () => console.log('Mini Uber server listening on port ' + env.port));
 
-startServer();
+    async function shutdown() {
+        clearInterval(timer);
+        await io.close();
+        if (redisClient.isOpen) redisClient.destroy();
+        await pool.end();
+    }
+
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+} catch (error) {
+    console.error('Server startup failed:', error.message);
+    process.exit(1);
+}
